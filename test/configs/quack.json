@@ -172,6 +172,7 @@
     {
       "reason": "FIXME: Not implemented Error: Multiple streaming scans or streaming scans + CTAS / insert in the same query are not currently supported",
       "paths": [
+        "test/sql/transaction/rename_table_schema_cache_pin.test",
         "test/sql/add_files/add_files_hive_many_columns.test",
         "test/sql/add_files/add_files_hive_partition_cast.test",
         "test/sql/add_files/add_files_nested_list_struct_nulls.test",

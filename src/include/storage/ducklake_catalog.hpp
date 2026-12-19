@@ -98,11 +98,15 @@ struct DuckLakeSchemaCacheEntry : public ObjectCacheEntry {
 	optional_idx GetEstimatedCacheMemory() const override;
 };
 
-//! Query-scoped pin for DuckLake schema cache entries, which guarantee memory safety before transaction finishes.
+//! Holds pins on DuckLake schema cache entries, keeping them alive while they are still referenced. Used both
+//! query-scoped (registered on the ClientContext, cleared at QueryEnd) and transaction-scoped (owned by the
+//! DuckLakeTransaction, cleared at commit/rollback).
 class DuckLakeSchemaPinState : public ClientContextState {
 public:
 	void QueryEnd(ClientContext &context) override;
 	void Pin(shared_ptr<DuckLakeSchemaCacheEntry> entry);
+	//! Clear all pinned schema cache entries for this pin state.
+	void Clear();
 
 private:
 	mutex lock;

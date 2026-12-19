@@ -1,0 +1,87 @@
+# name: test/sql/transaction/rename_table_schema_cache_pin.test
+# description: Tables renamed in a multi-statement transaction must be committed into their own schema, even when the schema version the transaction read was dropped from the schema cache before COMMIT
+# group: [transaction]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION __TEST_DIR__/{UUID}.db
+
+test-env DATA_PATH __TEST_DIR__
+
+# con1 swaps two tables with a pair of renames and keeps the transaction open. The renamed, transaction-local
+# table entries keep a bare reference to their parent schema entry, which lives in the schema cache entry of
+# the schema version con1 read. con2 then commits a schema change and drops that schema version from the cache.
+# At COMMIT con1 reads the schema id through that reference again: if nothing kept the cache entry alive this is
+# a use-after-free, and the tables are written with whatever schema id happens to be in the freed memory
+# (seen in production as schema_id 0, i.e. "main", plus an absolute table path).
+
+statement ok
+ATTACH 'ducklake:${DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '${DATA_PATH}/rename_table_schema_cache_pin_files', METADATA_CATALOG 'metadata')
+
+statement ok
+CREATE SCHEMA ducklake.s
+
+statement ok
+CREATE TABLE ducklake.s.t AS SELECT 1 AS i
+
+statement ok
+CREATE TABLE ducklake.s.t_register AS SELECT 2 AS i
+
+statement ok
+CREATE TABLE ducklake.main.churn (i INTEGER)
+
+statement ok con1
+BEGIN
+
+statement ok con1
+ALTER TABLE IF EXISTS ducklake.s.t RENAME TO t_previous
+
+statement ok con1
+ALTER TABLE ducklake.s.t_register RENAME TO t
+
+# con2 moves the schema on and drops the schema version con1 read from the cache
+statement ok con2
+ALTER TABLE ducklake.main.churn ADD COLUMN j INTEGER
+
+statement ok con2
+CALL ducklake_expire_snapshots('ducklake', older_than => now())
+
+# the next schema version gets loaded, so the memory of the dropped one can be reused. Without a pin that lives
+# as long as the transaction, an ASan build reports the use-after-free at COMMIT every time, and a release build
+# intermittently reads the schema id of "main" and files both tables there
+loop i 0 1
+
+statement ok con2
+ALTER TABLE ducklake.main.churn ADD COLUMN col_${i} INTEGER
+
+statement ok con2
+SELECT COUNT(*) FROM ducklake.main.churn
+
+endloop
+
+statement ok con1
+COMMIT
+
+# both renamed tables must be recorded in schema "s", with a path relative to it
+query TTI
+SELECT s.schema_name, t.table_name, t.path_is_relative
+FROM metadata.ducklake_table t
+JOIN metadata.ducklake_schema s USING (schema_id)
+WHERE t.end_snapshot IS NULL
+ORDER BY ALL
+----
+main	churn	true
+s	t	true
+s	t_previous	true
+
+query I
+SELECT i FROM ducklake.s.t
+----
+2
+
+query I
+SELECT i FROM ducklake.s.t_previous
+----
+1
