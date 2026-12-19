@@ -745,13 +745,20 @@ void DuckLakeTransaction::Start() {
 }
 
 void DuckLakeTransaction::Commit() {
-	if (ChangesMade()) {
-		FlushChanges();
-	} else if (connection) {
-		connection->Commit();
-		if (!state->flushed_inlined_tables.empty()) {
-			DropEmptySupersededInlinedTablesClientSide();
+	try {
+		if (ChangesMade()) {
+			FlushChanges();
+		} else if (connection) {
+			connection->Commit();
+			if (!state->flushed_inlined_tables.empty()) {
+				DropEmptySupersededInlinedTablesClientSide();
+			}
 		}
+	} catch (...) {
+		// A failed commit is not followed by Rollback(), and the transaction manager keeps the transaction object.
+		// Release the pins here, or every failed commit would keep its whole catalog set alive.
+		ClearSchemaCachePins();
+		throw;
 	}
 	connection.reset();
 	state->local_changes.Clear();
