@@ -582,12 +582,20 @@ DuckLakeCatalogInfo DuckLakeMetadataManager::GetCatalogForSnapshot(DuckLakeSnaps
 	auto &ducklake_catalog = transaction.GetCatalog();
 	return BuildCatalogForSnapshot(
 	    snapshot, [this](DuckLakeSnapshot s, string q) { return Query(s, q); }, ducklake_catalog.DataPath(),
-	    ducklake_catalog.Separator());
+	    ducklake_catalog.Separator(), GetCatalogColumnSource());
+}
+
+string DuckLakeMetadataManager::DefaultCatalogColumnSource() {
+	return "{METADATA_CATALOG}.ducklake_column";
+}
+
+string DuckLakeMetadataManager::GetCatalogColumnSource() {
+	return DefaultCatalogColumnSource();
 }
 
 DuckLakeCatalogInfo DuckLakeMetadataManager::BuildCatalogForSnapshot(
     DuckLakeSnapshot snapshot, const std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string)> &query_executor,
-    const string &base_data_path, const string &separator) {
+    const string &base_data_path, const string &separator, const string &column_source) {
 	DuckLakeCatalogInfo catalog;
 	// load the schema information
 	auto result = query_executor(snapshot, R"(
@@ -653,17 +661,23 @@ SELECT schema_id, tbl.table_id, table_uuid::VARCHAR, table_name,
 		      {SNAPSHOT_ID} >= col_tag.begin_snapshot AND ({SNAPSHOT_ID} < col_tag.end_snapshot OR col_tag.end_snapshot IS NULL)
 	) AS column_tags, default_value_type
 FROM {METADATA_CATALOG}.ducklake_table tbl
-LEFT JOIN {METADATA_CATALOG}.ducklake_column col USING (table_id)
+LEFT JOIN %s col USING (table_id)
 WHERE {SNAPSHOT_ID} >= tbl.begin_snapshot AND ({SNAPSHOT_ID} < tbl.end_snapshot OR tbl.end_snapshot IS NULL)
   AND (({SNAPSHOT_ID} >= col.begin_snapshot AND ({SNAPSHOT_ID} < col.end_snapshot OR col.end_snapshot IS NULL)) OR column_id IS NULL)
 ORDER BY table_id, parent_column NULLS FIRST, column_order
 )",
 	                                           ListAggregation(TAG_FIELDS), ListAggregation(INLINED_DATA_TABLES_FIELDS),
-	                                           ListAggregation(TAG_FIELDS)));
+	                                           ListAggregation(TAG_FIELDS), column_source));
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to get table information from DuckLake: ");
 	}
 	const idx_t COLUMN_INDEX_START = 8;
+	// With the plain ducklake_column table as the column source, a table only comes back without a column when it
+	// has no column rows at all. A source that returns only the visible column rows also yields such a row for a
+	// table whose column rows are all invisible at this snapshot, which the plain join filters out instead - these
+	// are told apart after the scan (see below).
+	const bool column_source_is_filtered = column_source != DefaultCatalogColumnSource();
+	vector<DuckLakeTableInfo> tables_without_columns;
 	auto &tables = catalog.tables;
 	for (auto &row : *result) {
 		auto table_id = TableIndex(row.GetValue<uint64_t>(1));
@@ -707,8 +721,14 @@ ORDER BY table_id, parent_column NULLS FIRST, column_order
 		}
 		auto &table_entry = tables.back();
 		if (row.GetValue<Value>(COLUMN_INDEX_START).IsNull()) {
-			throw InvalidInputException("Failed to load DuckLake - Table entry \"%s\" does not have any columns",
-			                            table_entry.name);
+			if (!column_source_is_filtered) {
+				throw InvalidInputException("Failed to load DuckLake - Table entry \"%s\" does not have any columns",
+				                            table_entry.name);
+			}
+			// this is the only row of this table: set it aside and decide once the scan is finished
+			tables_without_columns.push_back(std::move(table_entry));
+			tables.pop_back();
+			continue;
 		}
 		DuckLakeColumnInfo column_info;
 		column_info.id = FieldIndex(row.GetValue<uint64_t>(COLUMN_INDEX_START));
@@ -743,6 +763,23 @@ ORDER BY table_id, parent_column NULLS FIRST, column_order
 				throw InvalidInputException("Failed to load DuckLake - Could not find parent column for column %s",
 				                            column_info.name);
 			}
+		}
+	}
+	for (auto &table_info : tables_without_columns) {
+		// keep the behavior of the plain join: a table without any column row is an error, a table that only has
+		// column rows that are invisible at this snapshot is skipped
+		result = query_executor(snapshot, StringUtil::Format("SELECT COUNT(*) FROM %s WHERE table_id = %d",
+		                                                     DefaultCatalogColumnSource(), table_info.id.index));
+		if (result->HasError()) {
+			result->GetErrorObject().Throw("Failed to get column information from DuckLake: ");
+		}
+		idx_t column_row_count = 0;
+		for (auto &row : *result) {
+			column_row_count = row.GetValue<idx_t>(0);
+		}
+		if (column_row_count == 0) {
+			throw InvalidInputException("Failed to load DuckLake - Table entry \"%s\" does not have any columns",
+			                            table_info.name);
 		}
 	}
 	// load view information

@@ -1,0 +1,97 @@
+# name: test/sql/metadata/postgres_catalog_load_column_pushdown.test
+# description: On a PostgreSQL metadata catalog, loading the catalog must only fetch the ducklake_column rows visible at the snapshot
+# group: [metadata]
+
+require ducklake
+
+require parquet
+
+require-env DUCKLAKE_CI
+
+test-env DATA_PATH {TEST_DIR}
+
+# ducklake_column keeps a row for every version of every column. Planned by DuckDB over the Postgres scanner, the
+# snapshot predicate of the catalog load is not pushed down, so the whole table (all history) is copied out of
+# Postgres for every schema version that gets loaded. The Postgres metadata manager instead reads the columns
+# through postgres_query, with the snapshot predicate evaluated inside Postgres.
+
+statement ok
+LOAD postgres_scanner
+
+statement ok
+ATTACH 'ducklake:postgres:dbname=ducklakedb' AS ducklake (DATA_PATH '{DATA_PATH}/ducklake_postgres_column_pushdown', METADATA_CATALOG 'metadata')
+
+statement ok
+CREATE TABLE ducklake.t (id INTEGER, old_name VARCHAR, dropped INTEGER)
+
+statement ok
+ALTER TABLE ducklake.t RENAME COLUMN old_name TO new_name
+
+statement ok
+ALTER TABLE ducklake.t DROP COLUMN dropped
+
+statement ok
+ALTER TABLE ducklake.t ADD COLUMN added DOUBLE
+
+# history that the load has to leave behind: 3 live column rows, 2 ended ones
+query II
+SELECT COUNT(*) FILTER (WHERE end_snapshot IS NULL), COUNT(*) FILTER (WHERE end_snapshot IS NOT NULL)
+FROM metadata.ducklake_column
+----
+3	2
+
+statement ok
+CALL enable_logging('DuckLakeMetadata')
+
+# a new schema version: committing it and reading it both load the catalog
+statement ok
+ALTER TABLE ducklake.t ADD COLUMN last INTEGER
+
+query IIII
+SELECT * FROM ducklake.t
+----
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE ducklake.t)
+----
+id	INTEGER
+new_name	VARCHAR
+added	DOUBLE
+last	INTEGER
+
+# an older schema version is another catalog load
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM ducklake.t AT (VERSION => 1))
+----
+id	INTEGER
+old_name	VARCHAR
+dropped	INTEGER
+
+statement ok
+CALL disable_logging()
+
+# the catalog was loaded ...
+query I
+SELECT COUNT(*) > 0
+FROM duckdb_logs_parsed('DuckLakeMetadata')
+WHERE query LIKE '%ducklake_table tbl%'
+----
+true
+
+# ... and every load read the columns through postgres_query, with the snapshot predicate inside the passthrough
+query I
+SELECT COUNT(*)
+FROM duckdb_logs_parsed('DuckLakeMetadata')
+WHERE query LIKE '%ducklake_table tbl%'
+  AND NOT regexp_matches(query, 'LEFT JOIN \(SELECT \* FROM postgres_query\(''metadata'',\s+''SELECT [^'']*FROM "public".ducklake_column\s+WHERE \d+ >= begin_snapshot AND \(\d+ < end_snapshot OR end_snapshot IS NULL\)''\)\) col ')
+----
+0
+
+# ... never as a scan of the whole table
+query I
+SELECT COUNT(*)
+FROM duckdb_logs_parsed('DuckLakeMetadata')
+WHERE query LIKE '%ducklake_table tbl%'
+  AND query LIKE '%LEFT JOIN "metadata"."public".ducklake_column%'
+----
+0

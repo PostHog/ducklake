@@ -47,6 +47,9 @@ struct DuckLakeCommitContext {
 	std::function<unique_ptr<QueryResult>(string)> query_metadata;
 	//! Runs a snapshot-templated metadata-DB query (handles {SNAPSHOT_ID} substitution).
 	std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string)> query_metadata_with_snapshot;
+	//! FROM-clause item the catalog load reads ducklake_column from (DuckLakeMetadataManager::GetCatalogColumnSource).
+	//! Empty means the plain metadata table.
+	string catalog_column_source;
 	//! Optional Appender fast-path.
 	std::function<bool(DuckLakeSnapshot &, const vector<DuckLakeFileInfo> &, const vector<DuckLakeTableInfo> &,
 	                   vector<DuckLakeSchemaInfo> &)>

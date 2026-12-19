@@ -1,0 +1,202 @@
+# name: test/sql/catalog/catalog_load_column_history.test
+# description: Loading the catalog at a snapshot returns exactly the columns visible at that snapshot, whatever history ducklake_column holds
+# group: [catalog]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION __TEST_DIR__/{UUID}.db
+
+test-env DATA_PATH __TEST_DIR__
+
+# ducklake_column keeps a row for every version of every column. The catalog load must only use the rows that
+# are visible at the snapshot it loads, for every metadata backend (on Postgres that filter runs inside Postgres).
+
+statement ok
+ATTACH 'ducklake:${DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '${DATA_PATH}/catalog_load_column_history_files', METADATA_CATALOG 'metadata')
+
+statement ok
+CREATE SCHEMA ducklake.s
+
+# snapshot 2
+statement ok
+CREATE TABLE ducklake.s.t (id INTEGER NOT NULL, name VARCHAR DEFAULT 'x', nested STRUCT(a INTEGER, b VARCHAR), tags INTEGER[])
+
+# snapshot 3
+statement ok
+CREATE TABLE ducklake.keep (k BIGINT)
+
+# snapshot 4
+statement ok
+ALTER TABLE ducklake.s.t ADD COLUMN extra DOUBLE DEFAULT 1.5
+
+# snapshot 5
+statement ok
+ALTER TABLE ducklake.s.t DROP COLUMN name
+
+# snapshot 6
+statement ok
+ALTER TABLE ducklake.s.t RENAME COLUMN extra TO renamed
+
+# snapshot 7
+statement ok
+ALTER TABLE ducklake.s.t ALTER COLUMN id SET DATA TYPE BIGINT
+
+# snapshot 8
+statement ok
+ALTER TABLE ducklake.s.t ADD COLUMN nested.c DATE
+
+# snapshot 9
+statement ok
+ALTER TABLE ducklake.s.t DROP COLUMN nested.a
+
+# snapshot 10
+statement ok
+COMMENT ON COLUMN ducklake.s.t.id IS 'the id'
+
+# snapshot 11
+statement ok
+CREATE TABLE ducklake.dropped (d INTEGER, e INTEGER)
+
+# snapshot 12
+statement ok
+DROP TABLE ducklake.dropped
+
+# snapshot 13: re-add a column with the name of a dropped one
+statement ok
+ALTER TABLE ducklake.s.t ADD COLUMN name INTEGER
+
+# the current schema version, loaded by a connection that has not seen any of the above
+query IIIII con2
+SELECT table_name, column_name, data_type, is_nullable, comment
+FROM duckdb_columns()
+WHERE database_name = 'ducklake'
+ORDER BY table_name, column_index
+----
+keep	k	BIGINT	true	NULL
+t	id	BIGINT	false	the id
+t	nested	STRUCT(b VARCHAR, c DATE)	true	NULL
+t	tags	INTEGER[]	true	NULL
+t	renamed	DOUBLE	true	NULL
+t	name	INTEGER	true	NULL
+
+query I con2
+SELECT column_default FROM duckdb_columns() WHERE database_name = 'ducklake' AND column_name = 'renamed'
+----
+'1.5'
+
+# every earlier schema version, each of which is a separate catalog load
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM ducklake.s.t AT (VERSION => 2))
+----
+id	INTEGER
+name	VARCHAR
+nested	STRUCT(a INTEGER, b VARCHAR)
+tags	INTEGER[]
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM ducklake.s.t AT (VERSION => 4))
+----
+id	INTEGER
+name	VARCHAR
+nested	STRUCT(a INTEGER, b VARCHAR)
+tags	INTEGER[]
+extra	DOUBLE
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM ducklake.s.t AT (VERSION => 5))
+----
+id	INTEGER
+nested	STRUCT(a INTEGER, b VARCHAR)
+tags	INTEGER[]
+extra	DOUBLE
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM ducklake.s.t AT (VERSION => 6))
+----
+id	INTEGER
+nested	STRUCT(a INTEGER, b VARCHAR)
+tags	INTEGER[]
+renamed	DOUBLE
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM ducklake.s.t AT (VERSION => 7))
+----
+id	BIGINT
+nested	STRUCT(a INTEGER, b VARCHAR)
+tags	INTEGER[]
+renamed	DOUBLE
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM ducklake.s.t AT (VERSION => 8))
+----
+id	BIGINT
+nested	STRUCT(a INTEGER, b VARCHAR, c DATE)
+tags	INTEGER[]
+renamed	DOUBLE
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM ducklake.s.t AT (VERSION => 9))
+----
+id	BIGINT
+nested	STRUCT(b VARCHAR, c DATE)
+tags	INTEGER[]
+renamed	DOUBLE
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM ducklake.dropped AT (VERSION => 11))
+----
+d	INTEGER
+e	INTEGER
+
+statement error
+SELECT * FROM ducklake.dropped AT (VERSION => 12)
+----
+does not exist
+
+# the number of column rows a load has to ignore is what makes the history expensive: check it is really there
+query I
+SELECT COUNT(*) > 0
+FROM metadata.ducklake_column
+WHERE end_snapshot IS NOT NULL
+----
+true
+
+# A table whose column rows are ALL invisible at the snapshot (a damaged catalog) is left out of the catalog,
+# it does not fail the load. snapshot 14 creates it, then all of its columns are ended at snapshot 15.
+statement ok
+CREATE TABLE ducklake.ghost (g INTEGER, h INTEGER)
+
+statement ok
+UPDATE metadata.ducklake_column
+SET end_snapshot = 15
+WHERE table_id = (SELECT table_id FROM metadata.ducklake_table WHERE table_name = 'ghost')
+
+# snapshot 15: a new schema version, so the catalog is loaded again
+statement ok
+CREATE TABLE ducklake.after_ghost (z INTEGER)
+
+query I
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'ducklake' ORDER BY ALL
+----
+after_ghost
+keep
+t
+
+# ... while it is still there at the snapshot where its columns were visible
+query II
+SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM ducklake.ghost AT (VERSION => 14))
+----
+g	INTEGER
+h	INTEGER
+
+# A table without any column row at all fails the load
+statement ok
+DELETE FROM metadata.ducklake_column
+WHERE table_id = (SELECT table_id FROM metadata.ducklake_table WHERE table_name = 'keep')
+
+statement error
+CREATE TABLE ducklake.after_delete (z INTEGER)
+----
+does not have any columns

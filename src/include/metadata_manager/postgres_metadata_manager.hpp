@@ -34,6 +34,9 @@ public:
 	                                                     const vector<LogicalType> &expected_types) override;
 	void InitializeDuckLake(bool has_explicit_schema, DuckLakeEncryption encryption) override;
 
+	//! Reads only the columns visible at the snapshot, filtered inside Postgres
+	string GetCatalogColumnSource() override;
+
 	unique_ptr<QueryResult> Execute(DuckLakeSnapshot snapshot, string &query) override;
 	unique_ptr<QueryResult> Execute(string &query) override;
 

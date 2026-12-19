@@ -350,6 +350,18 @@ unique_ptr<QueryResult> PostgresMetadataManager::PassthroughQuery(string &query)
 	return ExecuteQuery(query, "postgres_query");
 }
 
+string PostgresMetadataManager::GetCatalogColumnSource() {
+	// The catalog load joins ducklake_table with ducklake_column. Planned by DuckDB over the Postgres scanner, the
+	// snapshot-visibility predicate on ducklake_column is not pushed down (it sits above a LEFT JOIN, and its
+	// "end_snapshot IS NULL OR ..." half is not a pushable filter), so every load copies the whole table, including
+	// the rows of every column ever altered or dropped. Let Postgres apply the predicate instead.
+	return "(SELECT * FROM postgres_query({METADATA_CATALOG_NAME_LITERAL},\n"
+	       "    'SELECT table_id, begin_snapshot, end_snapshot, column_id, column_order, column_name, column_type,\n"
+	       "            initial_default, default_value, nulls_allowed, parent_column, default_value_type\n"
+	       "     FROM {METADATA_SCHEMA_ESCAPED}.ducklake_column\n"
+	       "     WHERE {SNAPSHOT_ID} >= begin_snapshot AND ({SNAPSHOT_ID} < end_snapshot OR end_snapshot IS NULL)'))";
+}
+
 string PostgresMetadataManager::GenerateFileColumnStatsCTEBody(const CTERequirement &req, TableIndex table_id) {
 	string select_list = "data_file_id";
 	for (const auto &stat : req.referenced_stats) {
