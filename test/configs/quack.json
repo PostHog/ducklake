@@ -70,6 +70,7 @@
     {
       "reason": "Test issues UPDATE against the metadata catalog directly",
       "paths": [
+        "test/sql/catalog/catalog_load_column_history.test",
         "test/sql/delete/delete_legacy_missing_mapping_after_rename_add_files.test"
       ]
     },

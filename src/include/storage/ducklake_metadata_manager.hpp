@@ -201,10 +201,19 @@ public:
 	//! Transaction-free build of the catalog snapshot. Caller supplies a snapshot-aware query
 	//! executor (responsible for `{METADATA_CATALOG}` / `{SNAPSHOT_ID}` substitution) plus the
 	//! data path and separator used for resolving stored relative paths.
+	//! `column_source` is the FROM-clause item the table columns are read from (see GetCatalogColumnSource).
 	static DuckLakeCatalogInfo
 	BuildCatalogForSnapshot(DuckLakeSnapshot snapshot,
 	                        const std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string)> &query_executor,
-	                        const string &base_data_path, const string &separator);
+	                        const string &base_data_path, const string &separator,
+	                        const string &column_source = DefaultCatalogColumnSource());
+	//! The FROM-clause item the catalog load reads ducklake_column from: the plain metadata table.
+	static string DefaultCatalogColumnSource();
+	//! The FROM-clause item the catalog load reads ducklake_column from. A backend may override this to return only
+	//! the column rows that are visible at {SNAPSHOT_ID} (plus, optionally, any other rows), so that the history of
+	//! every column ever altered or dropped does not have to be transferred on every catalog load. It must expose
+	//! the same columns as ducklake_column.
+	virtual string GetCatalogColumnSource();
 	virtual vector<DuckLakeGlobalStatsInfo> GetGlobalTableStats(DuckLakeSnapshot snapshot, TableIndex table_id);
 	//! Load record_count/next_row_id/table_size_bytes for EVERY table in one query.
 	//! Does not join ducklake_table_column_stats: see DuckLakeTableCardinality.

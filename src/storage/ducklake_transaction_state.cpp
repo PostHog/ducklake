@@ -1440,7 +1440,9 @@ string DuckLakeTransactionState::CommitChanges(DuckLakeCommitState &commit_state
 		}
 		batch_queries += DuckLakeMetadataManager::WriteNewTables(result.new_tables, resolved_table_paths);
 		auto existing_catalog = DuckLakeMetadataManager::BuildCatalogForSnapshot(
-		    commit_snapshot, context.query_metadata_with_snapshot, data_path, separator);
+		    commit_snapshot, context.query_metadata_with_snapshot, data_path, separator,
+		    context.catalog_column_source.empty() ? DuckLakeMetadataManager::DefaultCatalogColumnSource()
+		                                          : context.catalog_column_source);
 		batch_queries +=
 		    DuckLakeMetadataManager::WriteNewPartitionKeys(existing_catalog.partitions, result.new_partition_keys);
 		batch_queries += DuckLakeMetadataManager::WriteNewViews(result.new_views);
