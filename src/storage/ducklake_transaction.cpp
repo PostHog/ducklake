@@ -1356,7 +1356,13 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
                                         const DuckLakeRetryConfig &retry_config) {
 	DuckLakeCommitContext context;
 	context.conflict_query_executor = [&](string q) -> unique_ptr<QueryResult> {
-		auto result = metadata_manager->Query(transaction_snapshot, q);
+		// The conflict check runs before every commit retry, so it decides how fast a writer that lost the
+		// snapshot-id race can try again. Its queries are plain SQL over the metadata tables. Planned by DuckDB
+		// over a scanner (Postgres), "snapshot_id = (SELECT MAX(snapshot_id) ...)" and "snapshot_id > N" are not
+		// pushed down, so each retry copies all of ducklake_snapshot and ducklake_snapshot_changes to the client.
+		// With many retained snapshots and a busy catalog that takes longer than the gap between other writers'
+		// commits, and the retry loses again. Let the metadata server run them: there they are index lookups.
+		auto result = metadata_manager->PassthroughQuery(transaction_snapshot, q);
 		if (result->HasError()) {
 			result->GetErrorObject().Throw("Failed to commit DuckLake transaction - failed to get snapshot and "
 			                               "snapshot changes for conflict resolution:");

@@ -1,0 +1,102 @@
+# name: test/sql/transaction/commit_retry_conflict_check.test
+# description: A commit that loses the snapshot-id race re-reads the latest snapshot, the table stats and the changes of other transactions before it retries. The retry must commit with correct stats, and must still refuse a real conflict
+# group: [transaction]
+
+require ducklake
+
+require parquet
+
+test-env DUCKLAKE_CONNECTION __TEST_DIR__/{UUID}.db
+
+test-env DATA_PATH __TEST_DIR__
+
+# Every retry of a commit runs the conflict check. On a Postgres catalog it used to be planned by DuckDB over the
+# Postgres scanner, which copied all of ducklake_snapshot and ducklake_snapshot_changes to the client each time
+# (seen in production on a catalog that takes about two commits a second: a retry took longer than the gap between
+# other writers' commits, so writers lost the race 100 times in a row and gave up). It now runs on the metadata
+# server. This test
+# pins what the check must still return through that path: the latest snapshot, the changes made since the
+# transaction started, and the table stats the retried commit builds on.
+
+# no inlining: rows go to data files, so the delete conflict below is found by the query over
+# ducklake_delete_file / ducklake_data_file and not by the inlined-data check
+statement ok
+ATTACH 'ducklake:${DUCKLAKE_CONNECTION}' AS ducklake (DATA_PATH '${DATA_PATH}/commit_retry_conflict_check_files', METADATA_CATALOG 'metadata', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE ducklake.t (i INTEGER, s VARCHAR)
+
+statement ok
+CREATE TABLE ducklake.other (i INTEGER)
+
+statement ok
+INSERT INTO ducklake.t VALUES (1, 'it''s'), (2, NULL)
+
+# con1 starts and writes, other transactions commit several snapshots, some to the same table
+statement ok con1
+BEGIN
+
+statement ok con1
+INSERT INTO ducklake.t VALUES (100, 'zz')
+
+loop n 0 5
+
+statement ok con2
+INSERT INTO ducklake.other VALUES (${n})
+
+statement ok con2
+INSERT INTO ducklake.t VALUES (10 + ${n}, 'c')
+
+endloop
+
+# con1's first attempt collides with a snapshot id that is taken; the retry must succeed
+statement ok con1
+COMMIT
+
+query II
+SELECT COUNT(*), SUM(i) FROM ducklake.t
+----
+8	163
+
+# the retried commit added its rows to the stats the other transactions wrote, not to the stats it started from
+# (t holds 8 rows and other holds 5; one scan of the metadata table, which every catalog backend supports)
+query I
+SELECT MAX(record_count) FROM metadata.ducklake_table_stats
+----
+8
+
+query II
+SELECT MIN(i), MAX(i) FROM ducklake.t
+----
+1	100
+
+query I
+SELECT COUNT(*) FROM ducklake.t WHERE s IS NULL
+----
+1
+
+# snapshot ids stay dense: one snapshot per commit
+query I
+SELECT COUNT(*) = MAX(snapshot_id) + 1 FROM metadata.ducklake_snapshot
+----
+true
+
+# a real conflict is still found by the retry: both transactions delete from the same file
+statement ok con1
+BEGIN
+
+statement ok con1
+DELETE FROM ducklake.t WHERE i = 1
+
+statement ok con2
+DELETE FROM ducklake.t WHERE i = 2
+
+statement error con1
+COMMIT
+----
+Transaction conflict - attempting to delete from file
+
+query I
+SELECT COUNT(*) FROM ducklake.t
+----
+7
